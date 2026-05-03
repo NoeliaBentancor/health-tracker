@@ -27,6 +27,7 @@ dependencies {
     testImplementation(libs.spring.kafka.test)
     testImplementation(libs.testcontainers.kafka)
     testImplementation(libs.testcontainers.postgresql)
+    testImplementation(libs.testcontainers.junit.jupiter)
     testImplementation(libs.archunit.junit5)
     testImplementation(libs.awaitility)
     testCompileOnly(libs.lombok)
