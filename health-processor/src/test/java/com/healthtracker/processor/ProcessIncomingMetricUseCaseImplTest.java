@@ -1,5 +1,10 @@
 package com.healthtracker.processor;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
+
 import com.healthtracker.processor.application.usecase.ProcessIncomingMetricUseCaseImpl;
 import com.healthtracker.processor.domain.model.AnomalyAlert;
 import com.healthtracker.processor.domain.model.HealthMetric;
@@ -9,6 +14,13 @@ import com.healthtracker.processor.domain.port.output.AlertNotifierPort;
 import com.healthtracker.processor.domain.port.output.AlertRepositoryPort;
 import com.healthtracker.processor.domain.port.output.MetricRepositoryPort;
 import com.healthtracker.processor.domain.service.AnomalyDetector;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.OptionalDouble;
+import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -17,153 +29,168 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
-import java.time.Instant;
-import java.util.List;
-import java.util.OptionalDouble;
-import java.util.UUID;
-
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.*;
-
 @ExtendWith(MockitoExtension.class)
 @DisplayName("ProcessIncomingMetricUseCaseImpl")
 class ProcessIncomingMetricUseCaseImplTest {
 
-    @Mock
-    private MetricRepositoryPort metricRepositoryPort;
+  @Mock private MetricRepositoryPort metricRepositoryPort;
+  @Mock private AlertRepositoryPort alertRepositoryPort;
+  @Mock private AlertNotifierPort alertNotifierPort;
+  @Mock private AnomalyDetector anomalyDetector;
 
-    @Mock
-    private AlertRepositoryPort alertRepositoryPort;
+  private final Clock clock = Clock.fixed(Instant.parse("2024-01-15T10:00:00Z"), ZoneOffset.UTC);
 
-    @Mock
-    private AlertNotifierPort alertNotifierPort;
+  private ProcessIncomingMetricUseCaseImpl useCase;
 
-    @Mock
-    private AnomalyDetector anomalyDetector;
+  @BeforeEach
+  void setUp() {
+    useCase =
+        new ProcessIncomingMetricUseCaseImpl(
+            metricRepositoryPort,
+            alertRepositoryPort,
+            alertNotifierPort,
+            anomalyDetector,
+            new SimpleMeterRegistry(),
+            clock);
+  }
 
-    private ProcessIncomingMetricUseCaseImpl useCase;
+  private HealthMetric buildMetric(MetricType type, double value) {
+    return HealthMetric.builder()
+        .id(UUID.randomUUID())
+        .userId("user-123")
+        .metricType(type)
+        .value(value)
+        .unit("bpm")
+        .recordedAt(Instant.now())
+        .receivedAt(Instant.now())
+        .sourceDevice("Apple Watch")
+        .build();
+  }
 
-    @BeforeEach
-    void setUp() {
-        useCase = new ProcessIncomingMetricUseCaseImpl(
-                metricRepositoryPort, alertRepositoryPort, alertNotifierPort, anomalyDetector);
-    }
+  @Test
+  @DisplayName("should persist metric, run anomaly detection, save and notify alerts")
+  void shouldSaveMetricAndProcessAlerts() {
+    HealthMetric incoming = buildMetric(MetricType.HEART_RATE, 185.0);
+    when(metricRepositoryPort.saveIfAbsent(incoming)).thenReturn(true);
 
-    private HealthMetric buildMetric(MetricType type, double value) {
-        return HealthMetric.builder()
-                .id(UUID.randomUUID())
-                .userId("user-123")
-                .metricType(type)
-                .value(value)
-                .unit("bpm")
-                .recordedAt(Instant.now())
-                .receivedAt(Instant.now())
-                .sourceDevice("Apple Watch")
-                .build();
-    }
+    AnomalyAlert alert =
+        AnomalyAlert.builder()
+            .id(UUID.randomUUID())
+            .userId("user-123")
+            .metricId(incoming.getId())
+            .severity(Severity.HIGH)
+            .message("Heart rate critically elevated: 185.0 bpm")
+            .detectedAt(Instant.now())
+            .acknowledged(false)
+            .build();
 
-    @Test
-    @DisplayName("should save metric, run anomaly detection, save and notify alerts")
-    void shouldSaveMetricAndProcessAlerts() {
-        HealthMetric incoming = buildMetric(MetricType.HEART_RATE, 185.0);
-        HealthMetric saved = buildMetric(MetricType.HEART_RATE, 185.0);
-        when(metricRepositoryPort.save(incoming)).thenReturn(saved);
+    when(anomalyDetector.detect(eq(incoming), any(OptionalDouble.class)))
+        .thenReturn(List.of(alert));
+    when(alertRepositoryPort.save(alert)).thenReturn(alert);
 
-        AnomalyAlert alert = AnomalyAlert.builder()
-                .id(UUID.randomUUID())
-                .userId("user-123")
-                .metricId(saved.getId())
-                .severity(Severity.HIGH)
-                .message("Heart rate critically elevated: 185.0 bpm")
-                .detectedAt(Instant.now())
-                .acknowledged(false)
-                .build();
+    useCase.process(incoming);
 
-        when(anomalyDetector.detect(eq(saved), any(OptionalDouble.class))).thenReturn(List.of(alert));
-        when(alertRepositoryPort.save(alert)).thenReturn(alert);
+    verify(metricRepositoryPort).saveIfAbsent(incoming);
+    verify(anomalyDetector).detect(eq(incoming), any(OptionalDouble.class));
+    verify(alertRepositoryPort).save(alert);
+    verify(alertNotifierPort).notify(alert);
+  }
 
-        useCase.process(incoming);
+  @Test
+  @DisplayName("should skip anomaly detection when metric is a duplicate")
+  void shouldSkipProcessingForDuplicate() {
+    HealthMetric incoming = buildMetric(MetricType.HEART_RATE, 185.0);
+    when(metricRepositoryPort.saveIfAbsent(incoming)).thenReturn(false);
 
-        verify(metricRepositoryPort).save(incoming);
-        verify(anomalyDetector).detect(eq(saved), any(OptionalDouble.class));
-        verify(alertRepositoryPort).save(alert);
-        verify(alertNotifierPort).notify(alert);
-    }
+    useCase.process(incoming);
 
-    @Test
-    @DisplayName("should not call alert repository or notifier when no anomalies detected")
-    void shouldNotSaveAlertWhenNoAnomalies() {
-        HealthMetric incoming = buildMetric(MetricType.HEART_RATE, 75.0);
-        HealthMetric saved = buildMetric(MetricType.HEART_RATE, 75.0);
-        when(metricRepositoryPort.save(incoming)).thenReturn(saved);
-        when(anomalyDetector.detect(eq(saved), any(OptionalDouble.class))).thenReturn(List.of());
+    verify(metricRepositoryPort).saveIfAbsent(incoming);
+    verifyNoInteractions(anomalyDetector);
+    verifyNoInteractions(alertRepositoryPort);
+    verifyNoInteractions(alertNotifierPort);
+  }
 
-        useCase.process(incoming);
+  @Test
+  @DisplayName("should not call alert repo or notifier when no anomalies detected")
+  void shouldNotSaveAlertWhenNoAnomalies() {
+    HealthMetric incoming = buildMetric(MetricType.HEART_RATE, 75.0);
+    when(metricRepositoryPort.saveIfAbsent(incoming)).thenReturn(true);
+    when(anomalyDetector.detect(eq(incoming), any(OptionalDouble.class))).thenReturn(List.of());
 
-        verify(metricRepositoryPort).save(incoming);
-        verify(anomalyDetector).detect(eq(saved), any(OptionalDouble.class));
-        verifyNoInteractions(alertRepositoryPort);
-        verifyNoInteractions(alertNotifierPort);
-    }
+    useCase.process(incoming);
 
-    @Test
-    @DisplayName("should fetch 7-day HRV average when metric type is HRV")
-    void shouldFetchHrvAverageForHrvMetric() {
-        HealthMetric incoming = buildMetric(MetricType.HRV, 30.0);
-        HealthMetric saved = buildMetric(MetricType.HRV, 30.0);
-        when(metricRepositoryPort.save(incoming)).thenReturn(saved);
-        when(metricRepositoryPort.findAverageValueByUserIdAndMetricType(
-                eq("user-123"), eq(MetricType.HRV), any(Instant.class), any(Instant.class)))
-                .thenReturn(OptionalDouble.of(50.0));
-        when(anomalyDetector.detect(eq(saved), any(OptionalDouble.class))).thenReturn(List.of());
+    verify(anomalyDetector).detect(eq(incoming), any(OptionalDouble.class));
+    verifyNoInteractions(alertRepositoryPort);
+    verifyNoInteractions(alertNotifierPort);
+  }
 
-        useCase.process(incoming);
+  @Test
+  @DisplayName("should fetch 7-day HRV average when metric type is HRV")
+  void shouldFetchHrvAverageForHrvMetric() {
+    HealthMetric incoming = buildMetric(MetricType.HRV, 30.0);
+    when(metricRepositoryPort.saveIfAbsent(incoming)).thenReturn(true);
+    when(metricRepositoryPort.findAverageValueByUserIdAndMetricType(
+            eq("user-123"), eq(MetricType.HRV), any(Instant.class), any(Instant.class)))
+        .thenReturn(OptionalDouble.of(50.0));
+    when(anomalyDetector.detect(eq(incoming), any(OptionalDouble.class))).thenReturn(List.of());
 
-        verify(metricRepositoryPort).findAverageValueByUserIdAndMetricType(
-                eq("user-123"), eq(MetricType.HRV), any(Instant.class), any(Instant.class));
-    }
+    useCase.process(incoming);
 
-    @Test
-    @DisplayName("should NOT fetch HRV average for non-HRV metrics")
-    void shouldNotFetchHrvAverageForNonHrvMetrics() {
-        HealthMetric incoming = buildMetric(MetricType.STEPS, 5000.0);
-        HealthMetric saved = buildMetric(MetricType.STEPS, 5000.0);
-        when(metricRepositoryPort.save(incoming)).thenReturn(saved);
-        when(anomalyDetector.detect(eq(saved), any(OptionalDouble.class))).thenReturn(List.of());
+    verify(metricRepositoryPort)
+        .findAverageValueByUserIdAndMetricType(
+            eq("user-123"), eq(MetricType.HRV), any(Instant.class), any(Instant.class));
+  }
 
-        useCase.process(incoming);
+  @Test
+  @DisplayName("should NOT fetch HRV average for non-HRV metrics")
+  void shouldNotFetchHrvAverageForNonHrvMetrics() {
+    HealthMetric incoming = buildMetric(MetricType.STEPS, 5000.0);
+    when(metricRepositoryPort.saveIfAbsent(incoming)).thenReturn(true);
+    when(anomalyDetector.detect(eq(incoming), any(OptionalDouble.class))).thenReturn(List.of());
 
-        verify(metricRepositoryPort, never()).findAverageValueByUserIdAndMetricType(
-                any(), any(), any(), any());
-    }
+    useCase.process(incoming);
 
-    @Test
-    @DisplayName("should save multiple alerts when multiple anomalies detected")
-    void shouldSaveMultipleAlerts() {
-        HealthMetric incoming = buildMetric(MetricType.HEART_RATE, 185.0);
-        HealthMetric saved = buildMetric(MetricType.HEART_RATE, 185.0);
-        when(metricRepositoryPort.save(incoming)).thenReturn(saved);
+    verify(metricRepositoryPort, never())
+        .findAverageValueByUserIdAndMetricType(any(), any(), any(), any());
+  }
 
-        AnomalyAlert alert1 = AnomalyAlert.builder()
-                .id(UUID.randomUUID()).userId("user-123").metricId(saved.getId())
-                .severity(Severity.HIGH).message("Alert 1").detectedAt(Instant.now()).build();
-        AnomalyAlert alert2 = AnomalyAlert.builder()
-                .id(UUID.randomUUID()).userId("user-123").metricId(saved.getId())
-                .severity(Severity.MEDIUM).message("Alert 2").detectedAt(Instant.now()).build();
+  @Test
+  @DisplayName("should save multiple alerts when multiple anomalies detected")
+  void shouldSaveMultipleAlerts() {
+    HealthMetric incoming = buildMetric(MetricType.HEART_RATE, 185.0);
+    when(metricRepositoryPort.saveIfAbsent(incoming)).thenReturn(true);
 
-        when(anomalyDetector.detect(eq(saved), any(OptionalDouble.class))).thenReturn(List.of(alert1, alert2));
-        when(alertRepositoryPort.save(any())).thenAnswer(inv -> inv.getArgument(0));
+    AnomalyAlert alert1 =
+        AnomalyAlert.builder()
+            .id(UUID.randomUUID())
+            .userId("user-123")
+            .metricId(incoming.getId())
+            .severity(Severity.HIGH)
+            .message("Alert 1")
+            .detectedAt(Instant.now())
+            .build();
+    AnomalyAlert alert2 =
+        AnomalyAlert.builder()
+            .id(UUID.randomUUID())
+            .userId("user-123")
+            .metricId(incoming.getId())
+            .severity(Severity.MEDIUM)
+            .message("Alert 2")
+            .detectedAt(Instant.now())
+            .build();
 
-        useCase.process(incoming);
+    when(anomalyDetector.detect(eq(incoming), any(OptionalDouble.class)))
+        .thenReturn(List.of(alert1, alert2));
+    when(alertRepositoryPort.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
-        ArgumentCaptor<AnomalyAlert> captor = ArgumentCaptor.forClass(AnomalyAlert.class);
-        verify(alertRepositoryPort, times(2)).save(captor.capture());
-        verify(alertNotifierPort, times(2)).notify(any());
+    useCase.process(incoming);
 
-        List<AnomalyAlert> capturedAlerts = captor.getAllValues();
-        assertThat(capturedAlerts).extracting(AnomalyAlert::getMessage)
-                .containsExactlyInAnyOrder("Alert 1", "Alert 2");
-    }
+    ArgumentCaptor<AnomalyAlert> captor = ArgumentCaptor.forClass(AnomalyAlert.class);
+    verify(alertRepositoryPort, times(2)).save(captor.capture());
+    verify(alertNotifierPort, times(2)).notify(any());
+
+    assertThat(captor.getAllValues())
+        .extracting(AnomalyAlert::getMessage)
+        .containsExactlyInAnyOrder("Alert 1", "Alert 2");
+  }
 }

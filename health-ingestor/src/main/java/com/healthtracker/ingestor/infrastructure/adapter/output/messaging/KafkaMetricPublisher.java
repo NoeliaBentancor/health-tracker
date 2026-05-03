@@ -20,7 +20,7 @@ import java.util.concurrent.CompletableFuture;
 
 @Component
 @RequiredArgsConstructor
-public class KafkaMetricPublisher implements MetricPublisherPort {
+public class  KafkaMetricPublisher implements MetricPublisherPort {
 
   private static final Logger log = LoggerFactory.getLogger(KafkaMetricPublisher.class);
 
